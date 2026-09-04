@@ -84,6 +84,31 @@ whether it is correct (it always is, in the conservative direction):
 
 The global `confidence` is the least informative label across fragments.
 
+## Per-column stats coverage
+
+For every column a `stats_safe` fragment references, the analysis reports
+how many of the files entering the data-skipping phase (the partition
+survivors, or every file when nothing pruned before) carry the statistics
+that fragment actually needs. The requirement follows the operator:
+
+- `min_max`: comparisons, `IN`, `BETWEEN`, and a bare boolean column;
+- `null_count`: `IS NULL` and `IS NOT DISTINCT FROM NULL`;
+- `null_count_and_num_records`: `IS NOT NULL` and
+  `IS DISTINCT FROM NULL`;
+- `IS [NOT] DISTINCT FROM <value>` needs both a range and a null test,
+  so it requires `min_max` plus `null_count` (`IS DISTINCT FROM`) or
+  `min_max` plus `null_count_and_num_records` (`IS NOT DISTINCT FROM`).
+
+A column is reported once per required family, so one column can carry
+more than one coverage row. A file without the required statistics is never
+skipped by that fragment, so coverage bounds what data skipping *can* do
+before any ranges are compared. Coverage is diagnostic only: it never
+changes the survivor set. Columns are reported under their logical
+names; under column mapping the statistics are resolved by physical
+name. When a predicate column cannot be resolved against the table
+schema, the block degrades to `null` rather than report a number that
+might be wrong.
+
 ## Diagnostics (`--explain-why`)
 
 `--explain-why` turns the report into advice: a set of diagnoses, each a
@@ -152,10 +177,15 @@ adjusted:
 
 The report reflects what the metadata makes possible, computed with the
 strongest sound techniques in production use. Engines make different
-choices; the known divergences are documented in the README's *Current
-limitations* (notably `IN`-list strategies). The report never overstates
-correctness: only, potentially, the pruning a specific engine will
-realize.
+choices; the known divergence is the `IN`-list strategy. delta-explain
+expands `IN` lists into OR-of-equalities, the strongest sound form, with
+no size cap; DataFusion-based engines (delta-rs) do the same expansion
+but stop skipping past 20 list items, and delta-spark evaluates an
+imprecise range test over the whole list
+(`min(values) <= col <= max(values)`), which keeps more files on sparse
+lists. On `IN`-heavy predicates a specific engine may therefore prune
+less than this report shows. The report never overstates correctness:
+only, potentially, the pruning a specific engine will realize.
 
 ## Exit codes and the error contract
 
@@ -191,8 +221,9 @@ separate mode.
 
 - Statistics exist only for the first `delta.dataSkippingNumIndexedCols`
   leaf columns; predicates past the budget classify as `stats-safe` but
-  cannot prune, and `stats.mode` reflects table coverage, not per-predicate
-  reachability.
+  cannot prune. The per-column `stats_coverage` block makes this visible
+  per predicate column (a column past the budget shows zero covered
+  files), while `stats.mode` keeps reflecting table-wide coverage.
 - On a fully checkpointed log (no JSON commits): an *empty* partitioned
   table's partition columns are undetectable, and liquid clustering is
   undetectable.
