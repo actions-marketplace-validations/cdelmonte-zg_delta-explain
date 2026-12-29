@@ -17,7 +17,7 @@ come in by environment, by profile, or by explicit options.
   eval $(aws configure export-credentials --profile corp --format env)
   delta-explain --env-creds s3://bucket/table -w "..."
   ```
-- **Static keys** (MinIO, local dev): pass them via repeated `--option
+- **Static keys** (S3-compatible stores, local dev): pass them via repeated `--option
   KEY=VALUE`, expanding from environment variables to keep secrets out of `argv`.
 
 ## Examples
@@ -37,9 +37,33 @@ delta-explain gs://bucket/table -w "day >= DATE '2026-01-01'"
 ```
 
 The end-to-end walkthroughs for
-[MinIO/S3](https://github.com/cdelmonte-zg/delta-explain/tree/main/examples/minio-s3)
+[S3-compatible storage](https://github.com/cdelmonte-zg/delta-explain/tree/main/examples/s3-compatible)
 and [GCS](https://github.com/cdelmonte-zg/delta-explain/tree/main/examples/gcs)
 live in `examples/`.
+
+## Unity Catalog
+
+A table that lives in Unity Catalog (Databricks, or the open-source
+server) can be named instead of located:
+
+```bash
+export DATABRICKS_HOST=https://<workspace>.cloud.databricks.com
+export DATABRICKS_TOKEN=<personal access token>
+delta-explain --catalog unity sales.events.orders -w "country = 'DE' AND age > 40"
+```
+
+The catalog answers with the table's storage location and vends temporary
+credentials for it, which is what the table is read with: no cloud
+credentials of your own are involved, and `--env-creds`, `--profile` and
+`--public` are rejected in this mode. `--option` still configures the
+transport, which matters for S3-compatible stores (endpoint, path style),
+and `--region` applies when the vended credentials are AWS ones. The
+report shows the resolved location (`Resolved:` in the
+text, `catalog` in the JSON). AWS, Azure and GCP credentials are
+supported. The
+[catalog stack](https://github.com/cdelmonte-zg/delta-explain/tree/main/examples/catalogs)
+in `examples/` runs the whole flow locally against the open-source
+server, RustFS and (optionally) a real ADLS Gen2 account.
 
 Valid `--option` keys pass through to the
 [`object_store`](https://docs.rs/object_store/) builders; see upstream for the

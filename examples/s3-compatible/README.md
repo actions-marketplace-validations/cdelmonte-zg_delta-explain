@@ -1,7 +1,7 @@
-# delta-explain against S3-compatible storage (MinIO)
+# delta-explain against S3-compatible storage (RustFS)
 
 A self-contained example that runs `delta-explain` against an `s3://` table on a
-local [MinIO](https://min.io) server, no AWS account, no Spark. It also shows
+local [RustFS](https://github.com/rustfs/rustfs) server, no AWS account, no Spark. It also shows
 the tool's core point: the same logical data prunes very differently depending
 on physical layout.
 
@@ -11,15 +11,15 @@ on physical layout.
 - Docker + `docker compose` (v2) or `docker-compose` (v1)
 - Python 3 with `pip`
 
-## 1. Start MinIO and create the bucket
+## 1. Start RustFS and create the bucket
 
 ```bash
 docker compose up -d            # or: docker-compose up -d
 ```
 
-MinIO API is on `http://localhost:9000`; the web console is on
-`http://localhost:9001` (`minioadmin` / `minioadmin`). The `lake` bucket is
-created automatically.
+The S3 API is on `http://localhost:9000`; the web console is on
+`http://localhost:9001/rustfs/console/` (`rustfsadmin` / `rustfsadmin`). The
+`lake` bucket is created automatically.
 
 ## 2. Write two Delta tables
 
@@ -41,8 +41,8 @@ All `s3://` access needs the endpoint and credentials passed as `--option`s:
 delta-explain s3://lake/users \
   --option endpoint=http://localhost:9000 \
   --option allow_http=true \
-  --option access_key_id=minioadmin \
-  --option secret_access_key=minioadmin \
+  --option access_key_id=rustfsadmin \
+  --option secret_access_key=rustfsadmin \
   --option virtual_hosted_style_request=false \
   --region us-east-1 \
   -w "country = 'DE' AND age > 55"
@@ -64,11 +64,11 @@ with `deltalake` available, that writes the same two layouts from a notebook:
 
 ```bash
 docker compose up -d          # or: docker-compose up -d
-# open http://localhost:8889/?token=delta  and run minio-s3.ipynb
+# open http://localhost:8889/?token=delta  and run s3-compatible.ipynb
 ```
 
 The notebook mirrors `write_tables.py` but runs inside the compose network, so it
-reaches MinIO at `minio:9000` (vs `localhost:9000` from the host). It uses port
+reaches RustFS at `rustfs:9000` (vs `localhost:9000` from the host). It uses port
 8889, so it can run **at the same time as the GCS example's notebook** (8888).
 `delta-explain` still reads from the host exactly as in step 3.
 
@@ -87,7 +87,7 @@ production.
 ## Notes
 
 - The same `--option` keys work for any S3-compatible store; point `endpoint` at
-  your own MinIO/Ceph/etc. For real AWS, drop `endpoint`/`allow_http` and use
+  your own RustFS/Ceph/etc. For real AWS, drop `endpoint`/`allow_http` and use
   `--env-creds` or an instance profile.
 - Tables live under a bucket sub-prefix (`lake/users`), which works as expected.
 - `--option` keys also accept the `aws_`-prefixed spelling (e.g. `aws_endpoint`).

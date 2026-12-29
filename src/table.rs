@@ -1,14 +1,16 @@
 use std::sync::Arc;
 
 use delta_kernel::{Engine, Snapshot};
-use object_store::DynObjectStore;
 use url::Url;
+
+use crate::scan::scan_cache::CachedScanMetadata;
 
 use super::error::{Error, Result};
 use super::instrumentation::Instrumentation;
 use super::metadata;
 
 pub struct TableState {
+    pub(crate) scan_cache: CachedScanMetadata,
     pub snapshot: Arc<Snapshot>,
     pub metadata: metadata::TableMetadata,
 }
@@ -20,12 +22,19 @@ pub struct OpenOptions {
 
 pub fn open(
     table_url: &Url,
-    store: &Arc<DynObjectStore>,
     engine: &dyn Engine,
     options: OpenOptions,
     instrumentation: &mut dyn Instrumentation,
 ) -> Result<TableState> {
-    let log = metadata::log::read_log_metadata(table_url, store, options.version)?;
+    let mut snapshot_builder = Snapshot::builder_for(table_url.clone());
+    if let Some(version) = options.version {
+        snapshot_builder = snapshot_builder.at_version(version);
+    }
+    let snapshot = snapshot_builder
+        .build(engine)
+        .map_err(Error::from_filesystem_snapshot)?;
+
+    let log = metadata::snapshot::read_snapshot_metadata(&snapshot, engine)?;
 
     if let Some(feature) = metadata::features::catalog_managed_feature(&log.reader_features) {
         return Err(Error::UnsupportedTable(format!(
@@ -39,18 +48,9 @@ pub fn open(
                      tables yet"
         )));
     }
+    let (baseline, scan_cache) = metadata::scan::scan_baseline(snapshot.clone(), engine)?;
 
-    let mut snapshot_builder = Snapshot::builder_for(table_url.clone());
-
-    if let Some(version) = options.version {
-        snapshot_builder = snapshot_builder.at_version(version);
-    }
-
-    let snapshot = snapshot_builder.build(engine)?;
-
-    let baseline = metadata::scan::scan_baseline(snapshot.clone(), engine)?;
-
-    let partition_columns = metadata::resolve_partition_columns(&log, &baseline);
+    let partition_columns = log.partition_columns.clone();
 
     instrumentation.snapshot_opened(
         snapshot.version(),
@@ -66,8 +66,8 @@ pub fn open(
     );
 
     Ok(TableState {
+        scan_cache,
         snapshot,
-
         metadata: metadata::TableMetadata {
             log,
             baseline,

@@ -4,6 +4,10 @@ This document is the contributor-facing map of the codebase: how to build and
 test, how the modules fit together, and the conventions changes are expected to
 follow.
 
+Questions and ideas belong in
+[Discussions](https://github.com/cdelmonte-zg/delta-explain/discussions); bugs
+in [Issues](https://github.com/cdelmonte-zg/delta-explain/issues).
+
 ## Project overview
 
 `delta-explain` is a CLI that makes Delta Lake file pruning visible. Given a Delta
@@ -21,7 +25,7 @@ Design references live alongside the code:
 
 - `VISION.md`: the public roadmap
 - `docs/semantics.md`: the public contract (guarantees, degradation rules,
-  exit codes); `schemas/report-v0.5.schema.json` is the formal JSON contract,
+  exit codes); `schemas/report-v0.6.schema.json` is the formal JSON contract,
   enforced by `tests/integration/json_contract.rs`
 - `docs/adr/`: architecture decision records, the *why* behind module
   boundaries and contracts. Its README states the bar a decision must meet
@@ -56,6 +60,11 @@ not part of the public CLI surface; its output format is unstable by design.
 `cargo test --features debug-ir` includes its test module, and CI runs one
 leg with the feature enabled.
 
+`delta_kernel` and `delta_kernel_default_engine` are pinned to an exact
+version and move together. The table metadata comes through the kernel's
+`internal-api` feature, which has no stability promise (ADR 0010): a kernel
+bump is judged by build and tests, never by its version number.
+
 One package, two targets: the
 `delta_explain` library (analysis machinery) and the `delta-explain` binary
 (CLI layer). The Rust API is internal and unstable; the stable contracts are
@@ -71,7 +80,7 @@ the full pip contract (maturin build, clean-venv install, bundled-binary
 discovery). Version is single-sourced from `Cargo.toml`.
 
 CI beyond the per-PR pipeline: `validation.yml` runs weekly and on
-dispatch - the Spark differential harness over MinIO plus an Azurite
+dispatch - the Spark differential harness over real S3 plus an Azurite
 end-to-end smoke of the az:// path. Releases publish wheels to PyPI via
 trusted publishing (environment `pypi`).
 
@@ -82,6 +91,7 @@ The pipeline is a chain of layers, each a directory (or single file) under
 
 ```
 CLI (main.rs)
+ -> catalog       table reference -> location + how to open storage
  -> storage       object-store + kernel engine construction
  -> table         snapshot open: log metadata, baseline scan, features
  -> execution     orchestrator: analysis + gates + report
@@ -91,28 +101,36 @@ CLI (main.rs)
  -> presentation  report + gates -> presentable model -> text/JSON
 ```
 
-- **`main.rs`**: the CLI layer and nothing else: parse args, `storage::open`,
-  `table::open`, `execution::execute`, `presentation::build`, render, exit
-  code (gate failures map to a nonzero exit; broken pipes exit clean).
+- **`main.rs`**: the CLI layer and nothing else: parse args,
+  `catalog::resolve`, `storage::open`, `table::open`, `execution::execute`,
+  `presentation::build`, render, exit code (gate failures map to a nonzero
+  exit; broken pipes exit clean).
 - **`table_uri.rs`**: path or URL -> the table `Url` handed to storage and
   the kernel.
+- **`catalog/`**: a `TableReference` (path, or a name in a catalog) ->
+  `ResolvedTable`: the location `Url`, how storage must be opened
+  (`UserConfigured`, or `CatalogVended` with typed `CatalogCredentials`),
+  and the provenance the report shows (ADR 0009). `unity.rs` is the Unity
+  Catalog REST client (table lookup, temporary credentials); the
+  translation of vended credentials into object-store options lives in
+  `storage`, not here.
 - **`storage/`**: resolves the object store and builds the kernel engine.
   `options.rs` merges the credential sources into `KEY=VALUE` options with
   explicit precedence (`--option` wins), `environment.rs` maps `--env-creds`
   environment variables, `aws_profile.rs` resolves static AWS profile
   credentials (SSO and `credential_process` produce an actionable error).
-- **`table.rs`**: opens the snapshot into a `TableState`: reads the JSON log
-  metadata, refuses catalog-managed tables (their truth lives outside the
-  filesystem log), runs the baseline scan, resolves partition columns
-  (log `metaData` primary, scan fallback for checkpoint-only logs), and
-  detects protocol features.
-- **`metadata/`**: what the Delta log says about the table. `log.rs` reads
-  the JSON commits (`partitionColumns`, reader/writer features, the
-  `delta.clustering` domain; the kernel exposes no public accessor for
-  system domains). `scan.rs` is the kernel-backed baseline: one
-  `scan_metadata` pass collecting the file listing and per-file stats
-  (checkpoint Parquet included). `stats.rs` owns `FileStats`, stats-JSON
-  parsing and nested flattening to dotted leaf keys. `features.rs` is
+- **`table.rs`**: opens the snapshot into a `TableState`: builds the kernel
+  snapshot, reads its metadata, refuses catalog-managed tables (the kernel
+  refuses them at build; `error.rs` says it in user words), runs the
+  baseline scan and detects protocol features.
+- **`metadata/`**: what the Delta log says about the table. `snapshot.rs`
+  reads it from the kernel `Snapshot` (`partitionColumns`, reader/writer
+  features, the `delta.clustering` domain) through the kernel's
+  `internal-api` feature (ADR 0010). `scan.rs` is the kernel-backed
+  baseline: one `scan_metadata` pass collecting the file listing and
+  per-file stats (checkpoint Parquet included). `stats.rs` owns
+  `FileStats`, stats-JSON parsing and nested flattening to dotted leaf
+  keys. `features.rs` is
   detect-and-declare for features that distort or reframe the numbers
   (deletion vectors, column mapping, liquid clustering); it feeds the JSON
   `table_features` block and table-level warnings, never how pruning is

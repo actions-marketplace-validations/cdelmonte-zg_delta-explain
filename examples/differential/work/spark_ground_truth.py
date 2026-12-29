@@ -18,34 +18,47 @@ import os
 
 from pyspark.sql import SparkSession, functions as F
 
-AK = os.environ.get("AWS_ACCESS_KEY_ID", "minioadmin")
-SK = os.environ.get("AWS_SECRET_ACCESS_KEY", "minioadmin")
-ENDPOINT = os.environ.get("MINIO_ENDPOINT", "http://minio:9000")
+AK = os.environ.get("AWS_ACCESS_KEY_ID", "rustfsadmin")
+SK = os.environ.get("AWS_SECRET_ACCESS_KEY", "rustfsadmin")
+ENDPOINT = os.environ.get("S3_ENDPOINT", "http://rustfs:9000")
+REAL_S3 = os.environ.get("DX_DIFF_REAL_S3") == "1"
+REGION = os.environ.get("AWS_REGION", "")
+# Spark speaks s3a://; the harness hands the prefix over in the s3:// form
+# delta-explain reads.
+S3_PREFIX = os.environ.get("DX_DIFF_S3_PREFIX", "s3://diff").rstrip("/")
+S3A_PREFIX = "s3a://" + S3_PREFIX.split("://", 1)[1]
 OUT = "/home/jovyan/work/ground_truth.json"
 TAXI_SRC = "/home/jovyan/work/taxi-src.parquet"
 
-spark = (
+builder = (
     SparkSession.builder.appName("dx-differential")
     .config("spark.jars.packages",
             "io.delta:delta-spark_2.13:4.3.0,org.apache.hadoop:hadoop-aws:3.4.2")
     .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
     .config("spark.sql.catalog.spark_catalog",
             "org.apache.spark.sql.delta.catalog.DeltaCatalog")
-    .config("spark.hadoop.fs.s3a.endpoint", ENDPOINT)
     .config("spark.hadoop.fs.s3a.access.key", AK)
     .config("spark.hadoop.fs.s3a.secret.key", SK)
-    .config("spark.hadoop.fs.s3a.path.style.access", "true")
-    .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
     .config("spark.hadoop.fs.s3a.aws.credentials.provider",
             "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider")
-    .getOrCreate()
 )
+if REAL_S3:
+    # AWS proper: default endpoint, TLS, virtual-hosted style; the region
+    # spares the SDK a probe that the demo IAM user is not allowed to make.
+    builder = builder.config("spark.hadoop.fs.s3a.endpoint.region", REGION)
+else:
+    builder = (
+        builder.config("spark.hadoop.fs.s3a.endpoint", ENDPOINT)
+        .config("spark.hadoop.fs.s3a.path.style.access", "true")
+        .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
+    )
+spark = builder.getOrCreate()
 spark.sparkContext.setLogLevel("WARN")
 
 with open("/home/jovyan/work/predicates.json") as f:
     config = json.load(f)
 
-# DX_DIFF_FRESH=1 forces a rewrite: an old MinIO volume would otherwise keep
+# DX_DIFF_FRESH=1 forces a rewrite: an old data volume would otherwise keep
 # serving a table whose layout no longer matches what this script writes.
 FRESH = os.environ.get("DX_DIFF_FRESH") == "1"
 
@@ -62,7 +75,7 @@ def table_exists(uri):
 
 def build_users(uri):
     if table_exists(uri):
-        print(f"{uri} exists, reusing")
+        print(f"{table_name(uri)} exists, reusing")
         return
     N = 60000
     df = (
@@ -79,12 +92,17 @@ def build_users(uri):
     (df.orderBy("country", "age").write.format("delta")
        .partitionBy("country").option("maxRecordsPerFile", 4000)
        .mode("overwrite").save(uri))
-    print("wrote", uri)
+    print("wrote", table_name(uri))
+
+
+def table_name(uri):
+    # Logs are public in CI: name the table, not the bucket it lives in.
+    return uri.rstrip("/").rsplit("/", 1)[-1]
 
 
 def build_taxi(uri):
     if table_exists(uri):
-        print(f"{uri} exists, reusing")
+        print(f"{table_name(uri)} exists, reusing")
         return
     cols = ["tpep_pickup_datetime", "trip_distance", "PULocationID",
             "DOLocationID", "payment_type", "fare_amount", "tip_amount", "total_amount"]
@@ -101,11 +119,11 @@ def build_taxi(uri):
     (df.orderBy("pickup_date", "fare_amount").write.format("delta")
        .partitionBy("pickup_date").option("maxRecordsPerFile", 20000)
        .mode("overwrite").save(uri))
-    print("wrote", uri)
+    print("wrote", table_name(uri))
 
 
 BUILDERS = {"users": build_users, "taxi": build_taxi}
-URIS = {"users": "s3a://diff/users", "taxi": "s3a://diff/taxi"}
+URIS = {"users": f"{S3A_PREFIX}/users", "taxi": f"{S3A_PREFIX}/taxi"}
 
 out = {}
 for name, predicates in config.items():

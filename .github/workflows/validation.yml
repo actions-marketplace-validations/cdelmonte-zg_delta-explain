@@ -2,7 +2,10 @@
 # here means a soundness or storage-path regression reached main.
 #
 # - differential: Spark ground truth vs delta-explain's survivor set over
-#   MinIO (the harness in examples/differential), fresh mode.
+#   real S3 (the harness in examples/differential), fresh mode, under a
+#   dedicated prefix of the demo bucket. The compose stack's RustFS is
+#   for local runs only: the weekly oracle must not depend on a registry
+#   serving an object-store image.
 # - azurite-smoke: the az:// path end to end against the Azure emulator
 #   (the automated version of the manual check that caught the az://
 #   log-reader regression).
@@ -11,6 +14,11 @@
 #   this leg validates what they cannot: real authentication, endpoints,
 #   and regions (the class of the two 0.4.0 cloud bugs, which no emulator
 #   caught). A leg skips itself when its secrets are not configured.
+# - catalog-vending: `--catalog unity` end to end on the catalogs stack
+#   (examples/catalogs): tables resolved by name and read with what the
+#   catalog vends must report the same survivors as the path reads. RustFS
+#   vending needs no secrets; the real GCS table joins when the key is
+#   configured, with the host's own key as the path baseline.
 name: Validation
 
 on:
@@ -25,7 +33,37 @@ jobs:
   differential:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    # Every run wipes the one prefix they all share: two at once would
+    # delete each other's tables mid-read.
+    concurrency:
+      group: validation-differential
+      cancel-in-progress: false
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      DX_DIFF_REAL_S3: "1"
+      DX_DIFF_S3_PREFIX: ${{ secrets.CLOUD_DIFF_S3_PREFIX }}
     steps:
+      - name: Gate on configured credentials
+        id: gate
+        run: |
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$DX_DIFF_S3_PREFIX" ]; then
+            echo "::error::AWS credentials or CLOUD_DIFF_S3_PREFIX not configured"
+            exit 1
+          fi
+          # The wipe steps delete everything under the prefix, and the demo
+          # tables of the real-cloud-smoke leg live in the same bucket.
+          case "${DX_DIFF_S3_PREFIX%/}" in
+            s3://?*/?*) ;;
+            *)
+              echo "::error::CLOUD_DIFF_S3_PREFIX must be s3://bucket/prefix, not a bare bucket"
+              exit 1
+              ;;
+          esac
+          # GitHub masks the full secret only; Spark logs the s3a:// form.
+          echo "::add-mask::$(printf '%s' "$DX_DIFF_S3_PREFIX" | sed 's|^s3://\([^/]*\).*|\1|')"
+
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
@@ -35,8 +73,14 @@ jobs:
       - name: Build
         run: cargo build --release
 
-      - name: Start MinIO + Spark
-        run: docker compose up -d
+      # Fresh mode overwrites the Delta tables, which leaves the data files
+      # of every previous run behind. The trailing slash keeps the delete
+      # from matching sibling prefixes.
+      - name: Wipe the S3 prefix
+        run: aws s3 rm --recursive --only-show-errors "${DX_DIFF_S3_PREFIX%/}/"
+
+      - name: Start Spark
+        run: docker compose up -d --no-deps spark
         working-directory: examples/differential
 
       # The checkout is owned by the runner user (uid 1001); the Spark
@@ -54,13 +98,7 @@ jobs:
       # the workflow it exists for (a pruning report on a CI run).
       - name: Render a report.html with the viewer
         run: |
-          ./target/release/delta-explain s3://diff/users \
-            --option aws_endpoint=http://localhost:9010 \
-            --option aws_allow_http=true \
-            --option aws_access_key_id=minioadmin \
-            --option aws_secret_access_key=minioadmin \
-            --option aws_virtual_hosted_style_request=false \
-            --option aws_region=us-east-1 \
+          ./target/release/delta-explain "$DX_DIFF_S3_PREFIX/users" --env-creds \
             -w "country LIKE '%E' AND age > 55" \
             --format json --verbose > report.json
           python3 - <<'EOF'
@@ -74,6 +112,10 @@ jobs:
         with:
           name: pruning-report
           path: report.html
+
+      - name: Wipe the S3 prefix after the run
+        if: always() && steps.gate.outcome == 'success'
+        run: aws s3 rm --recursive --only-show-errors "${DX_DIFF_S3_PREFIX%/}/"
 
   azurite-smoke:
     runs-on: ubuntu-latest
@@ -177,3 +219,57 @@ jobs:
           PY
           }
           run_smoke || { echo "first attempt failed, retrying once"; sleep 30; run_smoke; }
+
+  catalog-vending:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # The table path is a secret only because it names the demo bucket;
+    # the key itself is written in its own step below, and only when set.
+    env:
+      GCS_TABLE_PATH: ${{ secrets.CLOUD_SMOKE_GS_URI }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release
+
+      # The stack mounts the key into the Unity Catalog server, which vends
+      # tokens downscoped to the table; the driver reads the table by path
+      # with the same key as the baseline. Without a key the GCS table is
+      # simply not registered and the RustFS tables carry the check.
+      - name: Write the GCS service-account key
+        run: |
+          if [ -n "$GOOGLE_SERVICE_ACCOUNT_KEY" ] && [ -n "$GCS_TABLE_PATH" ]; then
+            printf '%s' "$GOOGLE_SERVICE_ACCOUNT_KEY" > "$RUNNER_TEMP/gcs-key.json"
+            echo "GOOGLE_SERVICE_ACCOUNT=$RUNNER_TEMP/gcs-key.json" >> "$GITHUB_ENV"
+            # GitHub masks the full secret only; the bucket alone would
+            # still show in Spark or server logs on a failure.
+            echo "::add-mask::$(printf '%s' "$GCS_TABLE_PATH" | sed 's|^gs://\([^/]*\).*|\1|')"
+          else
+            echo "GCS_TABLE_PATH=" >> "$GITHUB_ENV"
+            echo "no GCS key configured, RustFS vending only"
+          fi
+        env:
+          GOOGLE_SERVICE_ACCOUNT_KEY: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_KEY }}
+
+      # Everything but the catalog UI, which nothing here reads. Spark runs
+      # as uid 1000 inside its container and writes locations.json into the
+      # bind-mounted work/, which the runner's checkout owns as uid 1001.
+      - name: Start the catalogs stack
+        working-directory: examples/catalogs
+        run: |
+          chmod a+rwx work
+          docker compose up -d rustfs bootstrap metastore unitycatalog spark
+
+      - name: Write, register, resolve and read by name
+        run: DX_BIN=$PWD/target/release/delta-explain python3 examples/catalogs/run_catalogs.py --check
+
+      - name: Stack logs
+        if: failure()
+        working-directory: examples/catalogs
+        run: docker compose logs --no-color --tail 200 bootstrap unitycatalog
+

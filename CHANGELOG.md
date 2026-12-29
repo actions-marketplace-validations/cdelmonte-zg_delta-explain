@@ -7,9 +7,78 @@ and from v0.2.0 onwards the project follows [Semantic Versioning](https://semver
 The JSON output carries an explicit `schema_version` field whose changes also
 follow SemVer relative to that field.
 
-## [Unreleased]
+## [0.8.2] - 2026-11-27
 
-Nothing yet.
+### Changed
+
+- One log replay per run. The baseline scan keeps its file metadata in
+  memory, and the partition and data-skipping scans start from it instead
+  of replaying the Delta log again, so a predicate costs one log read
+  instead of three. Output and exit codes are unchanged. Measured locally
+  at 200k files, a run with a predicate is 8-17% faster. Peak memory grows
+  by 11-27%, also on runs without a predicate. The gain is larger on
+  remote object stores, where each replay is a round of reads. The README
+  Performance numbers are re-measured.
+- Upgraded delta_kernel to 0.30.1 and sqlparser to 0.64.
+
+### Fixed
+
+- Bumped `url` to 2.5.9 (RUSTSEC-2026-0592) and `quinn-udp` to 0.5.16
+  (RUSTSEC-2026-0538), both transitive.
+
+## [0.8.1] - 2026-10-28
+
+### Added
+
+- The weekly validation workflow now covers `--catalog unity`: the
+  catalogs stack (`examples/catalogs`) is brought up, tables are resolved
+  by name and read with vended credentials, and the driver's new `--check`
+  fails unless every route reports the same survivors.
+
+### Changed
+
+- Table metadata (partition columns, reader/writer features, clustering
+  domain) now comes from the kernel snapshot instead of a second read of
+  the JSON log: features are correct on checkpoint-only logs, and cloud
+  invocations skip one read per commit. Both kernel crates are pinned to
+  an exact version (ADR 0010). Output and exit codes are unchanged.
+- Upgraded delta_kernel to 0.30 (arrow 60, object_store 0.14). The
+  `cargo audit` ignores for quick-xml (RUSTSEC-2026-0194, -0195) are gone
+  with it, and the Unity Catalog GCP token now reaches the store as the
+  `bearer_token` option instead of a credential provider; behavior is
+  unchanged.
+
+## [0.8.0] - 2026-10-15
+
+### Added
+
+- `--catalog unity`: PATH is a Unity Catalog table name
+  (`catalog.schema.table`), resolved through the catalog's REST API
+  (`DATABRICKS_HOST`, `DATABRICKS_TOKEN`) and read with the temporary
+  credentials the catalog vends (AWS, Azure and GCP). `--env-creds`,
+  `--profile` and `--public` are rejected in catalog mode. The text
+  report gains a `Resolved:` line and the JSON a
+  `catalog` object (`kind`, `name`, `location`), null for a path:
+  `schema_version` 0.5.0 -> 0.6.0, new `schemas/report-v0.6.schema.json`.
+  The GitHub Action gains the matching `catalog` input.
+
+### Changed
+
+- The example stacks run on RustFS instead of MinIO (#174): MinIO is
+  archived and no public registry serves its images. `examples/minio-s3`
+  moves to `examples/s3-compatible`.
+- `examples/catalogs`: the Unity Catalog stack also vends downscoped
+  tokens for a real GCS bucket (`GCS_TABLE_PATH`, `GOOGLE_SERVICE_ACCOUNT`
+  in `.env`), and the driver reads every catalog table by name through
+  `--catalog unity` as well. The bootstrap handshake survives a request
+  left by a previous container and RustFS answering `/health` before its
+  S3 API is up.
+- GitHub releases carry this changelog's section for the version as
+  their notes, ahead of the generated list of merged PRs.
+- delta-kernel-rs 0.28 -> 0.29. Pruning results are unchanged. Two errors
+  that pass through from the kernel read differently: an empty
+  `_delta_log` now reports `No table version found`, and a table with row
+  tracking both enabled and suspended is refused at snapshot load.
 
 ## [0.7.0] - 2026-09-03
 

@@ -3,7 +3,7 @@ pub enum Error {
     /// Errors surfaced by delta-kernel-rs: log replay, metadata scans,
     /// snapshot resolution, object-store access made through the kernel.
     #[error(transparent)]
-    Kernel(#[from] delta_kernel::Error),
+    Kernel(#[from] delta_kernel::KernelError),
 
     /// The predicate could not be classified or lowered: invalid SQL, an
     /// unsupported construct, or a literal that cannot be typed.
@@ -45,6 +45,51 @@ pub enum Error {
     /// this variant: the CLI layer swallows it and keeps the gate verdict.
     #[error("Cannot write output: {0}")]
     Output(std::io::Error),
+
+    /// The HTTP exchange with the catalog failed before a response could be
+    /// read: connection, TLS, timeout. Carries the full cause chain, since
+    /// reqwest's top-level message alone ("error sending request") says
+    /// nothing about why.
+    #[error("Catalog request failed: {0}")]
+    CatalogRequest(String),
+
+    /// The catalog answered with an error (its body is kept verbatim), or
+    /// with a response this tool cannot interpret.
+    #[error("Catalog error {0}")]
+    Catalog(String),
+
+    /// The cached scan metadata belongs to a different snapshot version.
+    #[error("Cached scan version {cached} does not match snapshot version {snapshot}")]
+    ScanCacheVersionMismatch {
+        cached: delta_kernel::Version,
+        snapshot: delta_kernel::Version,
+    },
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(err: reqwest::Error) -> Self {
+        let mut message = err.to_string();
+        let mut source = std::error::Error::source(&err);
+        while let Some(cause) = source {
+            message.push_str(": ");
+            message.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        Error::CatalogRequest(message)
+    }
+}
+
+impl Error {
+    pub fn from_filesystem_snapshot(err: delta_kernel::KernelError) -> Self {
+        match err {
+            delta_kernel::KernelError::MaxCatalogVersion(_) => Self::UnsupportedTable(
+                "table is catalog-managed: delta-explain does not support \
+                     catalog-managed tables yet"
+                    .to_owned(),
+            ),
+            other => Self::Kernel(other),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
